@@ -151,7 +151,9 @@ class TestLineBotCore(unittest.TestCase):
         alert_text = json.dumps(alert_flex, ensure_ascii=False)
         self.assertIn("-9.3%", alert_text)
         self.assertIn("3×ATR20", alert_text)
-        self.assertNotIn("強制停損底線", alert_text)
+        self.assertNotIn("強制停損", alert_text)
+        self.assertNotIn("(-7.0%)", alert_text)  # 幅度必須等於實際警戒幅度
+        self.assertIn("(-9.3%)", alert_text)
 
         # 測試單股 BPA Flex
         single_flex = bot_flex.build_single_stock_flex(
@@ -214,7 +216,8 @@ class TestLineBotCore(unittest.TestCase):
             "波段回檔 ABC 修正結束，空方無力跌破！", 1020.0, 1025.0, 1000.0, 1050.0, 1075.0
         )
         self.assertEqual(sig_flex["type"], "bubble")
-        self.assertIn("高勝率買點觸發", sig_flex["header"]["contents"][0]["text"])
+        self.assertIn("買點通知", sig_flex["header"]["contents"][0]["text"])
+        self.assertNotIn("高勝率", json.dumps(sig_flex, ensure_ascii=False))
 
     def test_04_command_parser_integration(self):
         """測試自然語言指令解析與相應回覆"""
@@ -287,11 +290,12 @@ class TestLineBotCore(unittest.TestCase):
             mock_rt = {"close": 180.0, "price": 180.0, "is_realtime": True}
             with patch("monitor_worker.fetch_realtime_bar", return_value=mock_rt):
                 # 第一次巡邏：應觸發 1 則停損告警
-                triggered_first = monitor_worker.run_patrol_cycle(force_test=True)
-                self.assertEqual(triggered_first, 1)
+                self.assertEqual(monitor_worker.run_patrol_cycle([], force_test=True), 1)
+                with patch("monitor_worker.line_bot_api", None):
+                    self.assertEqual(monitor_worker.run_daily_digest(), 1)
 
                 # 第二次巡邏：當日已告警過，應啟動冷卻去重 (0 則)
-                triggered_second = monitor_worker.run_patrol_cycle(force_test=True)
+                triggered_second = monitor_worker.run_patrol_cycle([], force_test=True)
                 self.assertEqual(triggered_second, 0)
         finally:
             bot_db.DEFAULT_DB_PATH = old_db
@@ -323,11 +327,12 @@ class TestLineBotCore(unittest.TestCase):
 
             with patch("monitor_worker.check_bottom_confirmation_signals", return_value=mock_signal):
                 # 第一次巡邏：應發出 1 則買點通知
-                triggered_buy1 = monitor_worker.run_watchlist_patrol_cycle(force_test=True)
-                self.assertEqual(triggered_buy1, 1)
+                self.assertEqual(monitor_worker.run_watchlist_patrol_cycle([], force_test=True), 1)
+                with patch("monitor_worker.line_bot_api", None):
+                    self.assertEqual(monitor_worker.run_daily_digest(), 1)
 
                 # 第二次巡邏：當日已推播過，應啟動單日冷卻去重 (0 則)
-                triggered_buy2 = monitor_worker.run_watchlist_patrol_cycle(force_test=False)
+                triggered_buy2 = monitor_worker.run_watchlist_patrol_cycle([], force_test=False)
                 self.assertEqual(triggered_buy2, 0)
         finally:
             bot_db.DEFAULT_DB_PATH = old_db
@@ -671,13 +676,120 @@ class TestLineBotCore(unittest.TestCase):
         for trading, expected_calls in ((False, 0), (True, 1)):
             with patch("monitor_worker.is_market_open", return_value=True), \
                  patch("monitor_worker.is_trading_day", return_value=trading), \
+                 patch("monitor_worker._is_digest_time", return_value=True), \
                  patch("monitor_worker._pull_from_firestore"), \
                  patch("monitor_worker.time.sleep", side_effect=_StopLoop), \
-                 patch("monitor_worker.run_patrol_cycle", return_value=0) as stop_patrol, \
-                 patch("monitor_worker.run_watchlist_patrol_cycle", return_value=0) as buy_patrol:
+                 patch("monitor_worker.run_daily_digest", return_value=0) as digest:
                 with self.assertRaises(_StopLoop):
                     monitor_worker.start_worker_loop(interval_sec=60)
-            self.assertEqual((stop_patrol.call_count, buy_patrol.call_count), (expected_calls,) * 2)
+            self.assertEqual(digest.call_count, expected_calls)
+
+    def test_17_buy_alert_states_only_available_facts(self):
+        """買點卡：缺資料要寫缺，賣超不可寫成安全，盤中累計量不可判成量縮"""
+        import pandas as pd
+        import monitor_worker
+        from unittest.mock import patch
+        n = 30
+        df = pd.DataFrame({"date": pd.date_range("2026-11-20", periods=n), "close": [100.0] * (n - 1) + [99.0],
+                           "high": [101.0] * n, "low": [98.5] * n, "ema20": [99.0] * n,
+                           "vol_ma": [1000.0] * n, "volume": [1000.0] * (n - 1) + [300.0]})
+        res = {"df": df, "bpa_res": {"always_in_code": "AIL", "signals": []}, "sr_levels": {}, "close_now": 99.0,
+               "stock_name": "測試", "composite_rating": {"score": 82, "action_type": "BUY", "action_sub": "x"}}
+        chk = monitor_worker.check_bottom_confirmation_signals
+        with patch("monitor_worker._is_last_bar_complete", return_value=False):
+            sig = chk("2330", analysis_res=res)
+        self.assertNotIn("量縮", sig["signal_name"])
+        self.assertEqual((sig["inst_status"], sig["regime_status"]), ("法人資料未取得", "市況資料未取得"))
+        with patch("monitor_worker._is_last_bar_complete", return_value=True):
+            sig = chk("2330", analysis_res=dict(res, inst_df=pd.DataFrame({"total": [-100, -100, -50]})))
+        self.assertIn("量縮", sig["signal_name"])
+        self.assertIn("-250 張", sig["inst_status"])
+        self.assertNotIn("安全", sig["inst_status"])
+
+    def test_19_digest_only_after_close(self):
+        """每日通知只在 13:35 之後執行"""
+        from datetime import datetime as _dt
+        import monitor_worker
+        from unittest.mock import patch
+
+        class _StopLoop(BaseException):
+            pass
+
+        for hm, buy_calls in (((9, 5), 0), ((13, 34), 0), ((13, 35), 1), ((13, 50), 1)):
+            now = _dt(2027, 1, 4, *hm, tzinfo=monitor_worker.TW_TZ)
+            with patch("monitor_worker.datetime") as mock_dt, \
+                 patch("monitor_worker.is_trading_day", return_value=True), \
+                 patch("monitor_worker._pull_from_firestore"), \
+                 patch("monitor_worker.time.sleep", side_effect=_StopLoop), \
+                 patch("monitor_worker.run_daily_digest", return_value=0) as digest:
+                mock_dt.now.return_value = now
+                with self.assertRaises(_StopLoop):
+                    monitor_worker.start_worker_loop(interval_sec=60)
+            self.assertEqual(digest.call_count, buy_calls, hm)
+
+    def test_20_stop_alert_cooldown_five_days(self):
+        """同一檔停損 4 天前通知過就不再發，5 天前的可以再發"""
+        from datetime import datetime as _dt, timedelta as _td
+        import monitor_worker
+        from unittest.mock import patch
+        pos = [{"ticker": "2330", "cost_price": 1000.0, "stop_loss_pct": -10.0, "user_id": 1, "line_user_id": "U_test"}]
+        real = bot_db.should_send_alert
+        for days, sent in ((4, 0), (5, 1)):
+            db = os.path.join(self.test_dir, f"cool{days}.db")
+            bot_db.init_db(db)
+            uid = bot_db.get_or_create_user("U_test", db_path=db)["id"]
+            day = (_dt.now(monitor_worker.TW_TZ) - _td(days=days)).strftime("%Y-%m-%d")
+            bot_db.record_alert_log(uid, "2330", "STOP_LOSS_7", 800.0, day, db_path=db)
+            with patch("monitor_worker.bot_db.get_all_active_positions", return_value=[dict(pos[0], user_id=uid)]), \
+                 patch("monitor_worker.bot_db.should_send_alert", side_effect=lambda *a, **k: real(*a, db_path=db, **k)), \
+                 patch("monitor_worker._WORKER_PRICE_CACHE", {}), \
+                 patch("monitor_worker.fetch_realtime_bar", return_value={"close": 800.0}):
+                self.assertEqual(monitor_worker.run_patrol_cycle([]), sent, days)
+
+    def test_21_one_push_per_user_per_day(self):
+        """停損與買點合併成一則；失敗可重試，成功後當天不再發"""
+        import monitor_worker
+        from unittest.mock import patch, MagicMock
+        uid = bot_db.get_or_create_user(self.user_id, db_path=self.test_db)["id"]
+        uid2 = bot_db.get_or_create_user("U_test_2", db_path=self.test_db)["id"]
+        card = {"type": "bubble", "size": "giga", "body": {"type": "box", "layout": "vertical", "contents": []}}
+        mk = lambda u, l, t, k: {"user_id": u, "line_user_id": l, "ticker": t, "alert_type": k, "price": 1.0, "flex": card}
+        stops = lambda out, **k: out.extend([mk(uid, self.user_id, "2330", "STOP_LOSS_7"), mk(uid, self.user_id, "2454", "STOP_LOSS_7"),
+                                             mk(uid2, "U_test_2", "2330", "STOP_LOSS_7")])
+        buys = lambda out, **k: out.extend(mk(uid, self.user_id, str(3000 + i), "BPA_BUY_SETUP") for i in range(11))
+
+        class _Err(Exception):
+            status_code = 500
+
+        class _Dup(Exception):
+            status_code = 409
+
+        api = MagicMock()
+        api.push_message.side_effect = [_Err(), _Err(), _Err(), _Dup()]
+        with patch.object(bot_db, "DEFAULT_DB_PATH", self.test_db), patch("monitor_worker.line_bot_api", api), \
+             patch("monitor_worker.time.sleep"), \
+             patch("monitor_worker.run_patrol_cycle", side_effect=stops), \
+             patch("monitor_worker.run_watchlist_patrol_cycle", side_effect=buys):
+            self.assertEqual(monitor_worker.run_daily_digest(), 1)  # 第一人失敗；第二人 409 代表已送過
+            api.push_message.side_effect = None
+            self.assertEqual(monitor_worker.run_daily_digest(), 1)  # 只補發失敗的第一人
+            self.assertEqual(monitor_worker.run_daily_digest(), 0)
+        calls = api.push_message.call_args_list
+        self.assertEqual([c[0][0] for c in calls], [self.user_id] * 3 + ["U_test_2", self.user_id])
+        self.assertEqual(calls[0][1]["retry_key"], calls[4][1]["retry_key"])
+        self.assertNotEqual(calls[0][1]["retry_key"], calls[3][1]["retry_key"])
+        msgs = calls[4][0][1]
+        self.assertEqual([len(json.loads(str(x))["contents"]["contents"]) for x in msgs], [10, 3])
+        self.assertIn("浮虧警戒 2 檔、買點 11 檔", msgs[0].alt_text)
+
+    def test_18_capped_stop_basis_is_explained(self):
+        """警戒幅度被上限夾住時，依據要寫出來，否則 2×8% 和 -8% 對不起來"""
+        import core.indicators as ind
+        from unittest.mock import patch
+        with patch.object(ind, "_STOP_LEVEL_CACHE", {}), patch.object(ind, "compute_atr_pct", return_value=0.08):
+            _, pct, basis = ind.compute_risk_stop("9999", 100.0, analysis_res={"df": None}, is_market_bear=True)
+        self.assertAlmostEqual(pct, 0.08)
+        self.assertIn("套用上限 8%", basis)
 
 if __name__ == "__main__":
     unittest.main()

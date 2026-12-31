@@ -10,6 +10,7 @@ import os
 import sys
 import time
 import logging
+import uuid
 from datetime import datetime, timezone, timedelta
 import pandas as pd
 
@@ -56,18 +57,47 @@ _WORKER_ANALYSIS_LOCK = threading.Lock()
 _WORKER_PRICE_CACHE = TTLCache(maxsize=256, ttl=10)
 _WORKER_PRICE_LOCK = threading.Lock()
 
+_QUOTE_NAME_CACHE = {}
+
+def _display_name(ticker, market, name):
+    """twstock 代碼表沒有的新標的名稱會等於代號，改用證交所報價的名稱"""
+    if name and name != ticker:
+        return name
+    if ticker not in _QUOTE_NAME_CACHE:
+        try:
+            from core.quote_hub import fetch_realtime_quote
+            quote_name = (fetch_realtime_quote(ticker, market) or {}).get("name")
+        except Exception:
+            quote_name = None
+        if not quote_name:
+            return ticker
+        _QUOTE_NAME_CACHE[ticker] = quote_name
+    return _QUOTE_NAME_CACHE[ticker]
+
+def _is_last_bar_complete(df):
+    """最後一根日 K 是否已收盤（盤中的當日 K 棒量價都還沒定案）"""
+    if "date" not in df.columns:
+        return True
+    now = datetime.now(TW_TZ)
+    return pd.Timestamp(df["date"].iloc[-1]).date() < now.date() or (now.hour, now.minute) >= (13, 30)
+
 def is_market_open(force_test=False):
-    """判斷當前是否為台股開盤時段 (平日 09:00 ~ 13:35，嚴格鎖定台股 GMT+8 時區)"""
+    """判斷當前是否為台股開盤時段 (平日 09:00 ~ 13:50，嚴格鎖定台股 GMT+8 時區；13:30 後留給收盤買點掃描)"""
     if force_test:
         return True
     now = datetime.now(TW_TZ)
     if now.weekday() >= 5:  # 週六日休市
         return False
     now_min = now.hour * 60 + now.minute
-    return (9 * 60) <= now_min <= (13 * 60 + 35)
+    return (9 * 60) <= now_min <= (13 * 60 + 50)
 
-def run_patrol_cycle(force_test=False):
-    """執行一次持股風控巡邏比對"""
+def _is_digest_time():
+    """每日通知在 13:35 收盤價定案後才產生：盤中的當日 K 棒未完成，訊號與掛單價都會變動"""
+    now = datetime.now(TW_TZ)
+    return (now.hour, now.minute) >= (13, 35)
+
+def run_patrol_cycle(outbox, force_test=False):
+    """檢查持股浮虧警戒，把要通知的卡片放進 outbox（由 run_daily_digest 合併發送），回傳新增則數"""
     active_positions = bot_db.get_all_active_positions()
     if not active_positions:
         logger.debug("目前無活躍持倉監控需求。")
@@ -109,6 +139,9 @@ def run_patrol_cycle(force_test=False):
                 batch_quotes = fetch_realtime_quotes_batch(missing_items)
                 for t, market in missing_items:
                     rt = batch_quotes.get(t)
+                    if rt and rt.get("is_prev_close"):
+                        logger.debug(f"標的 {t} 今日尚無成交，不以昨收判斷警戒。")
+                        continue
                     if rt and rt.get("close") and rt["close"] > 0:
                         p_val = float(rt["close"])
                         price_cache[t] = p_val
@@ -145,28 +178,19 @@ def run_patrol_cycle(force_test=False):
 
         # 判定是否跌破浮虧警戒線
         if cur_p <= stop_7:
-            # 檢查今日是否已發送過告警（去重防騷擾）
-            if bot_db.should_send_alert(user_id, t, "STOP_LOSS_7"):
+            # 同一檔 5 天內只通知一次，避免長期虧損的持倉每天重複告警
+            if bot_db.should_send_alert(user_id, t, "STOP_LOSS_7", cooldown_days=5):
                 diff_pct = (cur_p - cost_p) / cost_p * 100
                 logger.warning(f"⚠️ 觸發浮虧警戒！用戶 {line_user_id} 標的 {t} 現價 {cur_p} 跌破警戒線 {stop_7}（-{stop_pct*100:.1f}%，依據 {stop_basis}）({diff_pct:.2f}%)")
 
+                sname = _display_name(t, mkt, sname)
                 alert_flex = bot_flex.build_stop_loss_alert_flex(
                     sname, t, cur_p, cost_p, stop_7, diff_pct,
                     stop_pct=stop_pct, stop_basis=stop_basis
                 )
 
-                if line_bot_api:
-                    try:
-                        msg = FlexSendMessage(alt_text=f"⚠️【浮虧警戒告警】{sname} ({t}) 跌破 -{stop_pct*100:.1f}% 警戒線", contents=alert_flex)
-                        line_bot_api.push_message(line_user_id, msg)
-                        logger.info(f"已發送 Push 推播至 LINE 用戶 {line_user_id}")
-                    except Exception as e:
-                        logger.error(f"發送 LINE Push 失敗: {e}")
-                else:
-                    logger.info(f"[模擬推播] 發送浮虧警戒卡至用戶 {line_user_id}")
-
-                # 記錄已發送日誌（今日不再重複通知）
-                bot_db.record_alert_log(user_id, t, "STOP_LOSS_7", cur_p)
+                outbox.append({"user_id": user_id, "line_user_id": line_user_id, "ticker": t,
+                               "alert_type": "STOP_LOSS_7", "price": cur_p, "flex": alert_flex})
                 alerts_triggered += 1
 
     return alerts_triggered
@@ -215,7 +239,7 @@ def check_bottom_confirmation_signals(ticker, market="tse", analysis_res=None):
                 logger.info(f"【{ticker}】綜合評分 {comp_score} 分未達品質門檻 (80 分)，攔截推播！")
                 return {"triggered": False}
         else:
-            comp_score = 85
+            comp_score = None
 
         always_code = bpa_res.get("always_in_code", "TR")
         signals = bpa_res.get("signals", [])
@@ -249,24 +273,16 @@ def check_bottom_confirmation_signals(ticker, market="tse", analysis_res=None):
         if regime_info and regime_info.get("is_adverse", False):
             logger.info(f"【{ticker}】當前處於 HMM 高波震盪市況，觸發市場狀態硬閘道攔截推播！")
             return {"triggered": False}
-        regime_status = regime_info.get("regime_name", "🟢 順勢波段環境") if regime_info else "🟢 順勢波段環境"
+        regime_status = regime_info.get("regime_name", "市況資料未取得") if regime_info else "市況資料未取得"
 
-        # ── 籌碼與雜訊指標標籤 ──
-        inst_status = "法人籌碼安全 (未見大額拋售)"
+        # ── 籌碼與波動標籤（只寫查得到的數字，沒有資料就寫沒有）──
+        inst_status = "法人資料未取得"
         if inst_df is not None and not inst_df.empty and "total" in inst_df.columns:
-            inst_net_3d = int(inst_df["total"].tail(3).sum())
-            inst_status = f"法人籌碼安全 (近3日累計 {inst_net_3d:+d}張)"
+            inst_status = f"法人近3日合計 {int(inst_df['total'].tail(3).sum()):+d} 張"
 
-        conformal_status = "Conformal 雜訊合格 (波動受控)"
-        if len(df) >= 5 and "high" in df.columns and "low" in df.columns and "close" in df.columns:
-            tr1 = df["high"] - df["low"]
-            tr2 = (df["high"] - df["close"].shift(1)).abs()
-            tr3 = (df["low"] - df["close"].shift(1)).abs()
-            daily_tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-            atr20_d = float(daily_tr.tail(20).mean()) if len(daily_tr) >= 5 else 1.0
-            today_rng = float(df["high"].iloc[-1] - df["low"].iloc[-1])
-            if atr20_d > 0:
-                conformal_status = f"Conformal 雜訊合格 ({today_rng / atr20_d:.2f}x ATR)"
+        conformal_status = "振幅資料不足"
+        if len(df) >= 5 and "high" in df.columns and "low" in df.columns and "close" in df.columns and atr20_d > 0:
+            conformal_status = f"今日振幅 {today_rng / atr20_d:.2f}×ATR20"
 
         # 判斷是否有特定輔助形態以豐富推播通知卡片內容
         h2_recent = "bpa_h2" in df.columns and bool(df["bpa_h2"].tail(5).any()) and always_code in ["AIL", "TR"]
@@ -286,7 +302,8 @@ def check_bottom_confirmation_signals(ticker, market="tse", analysis_res=None):
                 is_s1 = True
 
         wyckoff_vol_ok = False
-        if len(df) >= 2 and "vol_ma" in df.columns:
+        # 盤中的累計量還不是全日量，不能拿來和 20 日均量比「量縮」
+        if len(df) >= 2 and "vol_ma" in df.columns and _is_last_bar_complete(df):
             cur_vol = float(df["volume"].iloc[-1])
             vol_ma = float(df["vol_ma"].iloc[-1])
             prev_c = float(df["close"].iloc[-2])
@@ -294,20 +311,20 @@ def check_bottom_confirmation_signals(ticker, market="tse", analysis_res=None):
             wyckoff_vol_ok = (vol_ma > 0 and cur_vol <= 0.65 * vol_ma and cur_vol > vol_ma * 0.15 and -2.5 <= chg_p < 0 and close_now >= ema20_val * 0.99)
 
         if wyckoff_vol_ok:
-            sig_name = "💤 價跌量縮良性洗盤守穩"
-            sig_desc = f"回測月線呈現典型窒息量洗盤，量能僅 20MA 的 {(cur_vol/vol_ma)*100:.0f}%，主力惜售無拋壓，守穩關鍵均線！"
+            sig_name = "💤 價跌量縮，守在 20 EMA 附近"
+            sig_desc = f"當日下跌 {abs(chg_p):.1f}%，成交量為 20 日均量的 {cur_vol / vol_ma * 100:.0f}%，現價與 20 EMA（{ema20_val:.2f} 元）差 {(close_now / ema20_val - 1) * 100:+.1f}%。"
         elif is_h2:
-            sig_name = "🔥 High 2 (H2) 雙重底回踩買點"
-            sig_desc = "波段回檔 ABC 兩段修正結束，空方兩度向下試探無力跌破，多頭重啟順勢推升！"
+            sig_name = "🔥 近 5 日出現 High 2 (H2) 形態"
+            sig_desc = "近 5 根日 K 內出現兩段回檔後的 H2 形態。"
         elif is_ema_pb:
-            sig_name = "🛡️ 20 EMA 動態支撐回踩守穩"
-            sig_desc = f"多頭強勢主升段回踩 20 EMA（{ema20_val:.2f} 元）動態支撐，洗盤沉澱完畢，獲利了結賣壓耗竭！"
+            sig_name = "🛡️ 近 2 日回測 20 EMA"
+            sig_desc = f"近 2 根日 K 回測 20 EMA（{ema20_val:.2f} 元），現價與 20 EMA 差 {(close_now / ema20_val - 1) * 100:+.1f}%。"
         elif is_s1:
-            sig_name = "🔨 S1 關鍵支撐回測多頭反轉"
-            sig_desc = f"股價精確回測 S1（{s1:.2f} 元）重要防守位，浮現顯著下影線拒絕破底，多頭強力承接守穩！"
+            sig_name = "🔨 回測 S1 支撐"
+            sig_desc = f"當日最低 {today_low:.2f} 元回測 S1（{s1:.2f} 元），現價 {close_now:.2f} 元。"
         else:
-            sig_name = f"🟢 系統建議買入（綜合評分 {comp_score}）"
-            sig_desc = comp.get("action_sub", "主升動能強勁且 BPA 偏多，順勢佈局！")
+            sig_name = "🟢 系統建議買進" + (f"（綜合評分 {comp_score}）" if comp_score is not None else "")
+            sig_desc = (comp or {}).get("action_sub") or "綜合評分達買進門檻。"
 
         return {
             "triggered": True,
@@ -318,7 +335,8 @@ def check_bottom_confirmation_signals(ticker, market="tse", analysis_res=None):
             "target_1r": bpa_res.get("target_long_1r", round(close_now * 1.03, 2)),
             "target_2r": bpa_res.get("target_long_2r", round(close_now * 1.06, 2)),
             "close_now": close_now,
-            "stock_name": sname,
+            "stock_name": _display_name(ticker, market, sname),
+            "score": comp_score,
             "market": market,
             "inst_status": inst_status,
             "conformal_status": conformal_status,
@@ -329,10 +347,10 @@ def check_bottom_confirmation_signals(ticker, market="tse", analysis_res=None):
 
     return {"triggered": False}
 
-def run_watchlist_patrol_cycle(force_test=False):
+def run_watchlist_patrol_cycle(outbox, force_test=False):
     """
-    執行觀察名單 BPA 高勝率底部回測買點掃描
-    僅對當日尚未推播過 BPA_BUY_SETUP 的用戶與標的進行判定
+    掃描觀察名單買點，把要通知的卡片放進 outbox（由 run_daily_digest 合併發送），回傳新增則數
+    僅對近 5 日尚未通知過 BPA_BUY_SETUP 的用戶與標的進行判定
     """
     active_items = bot_db.get_all_active_watchlist()
     if not active_items:
@@ -362,7 +380,7 @@ def run_watchlist_patrol_cycle(force_test=False):
         if sig.get("triggered"):
             sname = sig.get("stock_name", t)
             close_now = sig.get("close_now", 0.0)
-            sig_name = sig.get("signal_name", "高勝率買點")
+            sig_name = sig.get("signal_name", "買點")
             sig_desc = sig.get("signal_desc", "")
             buy_stop = sig.get("buy_stop", close_now)
             sell_stop = sig.get("sell_stop", close_now)
@@ -374,9 +392,10 @@ def run_watchlist_patrol_cycle(force_test=False):
             alert_flex = bot_flex.build_buy_signal_alert_flex(
                 sname, t, sig_name, sig_desc, close_now,
                 buy_stop, sell_stop, t1, t2,
-                inst_status=sig.get("inst_status", "法人籌碼安全 (未見大額拋售)"),
-                conformal_status=sig.get("conformal_status", "Conformal 雜訊合格 (波動受控)"),
-                regime_status=sig.get("regime_status", "🟢 順勢波段環境")
+                inst_status=sig.get("inst_status", "法人資料未取得"),
+                conformal_status=sig.get("conformal_status", "振幅資料不足"),
+                regime_status=sig.get("regime_status", "市況資料未取得"),
+                score=sig.get("score")
             )
 
             for u in user_items:
@@ -384,23 +403,72 @@ def run_watchlist_patrol_cycle(force_test=False):
                 l_uid = u["line_user_id"]
 
                 if bot_db.should_send_alert(uid, t, "BPA_BUY_SETUP", cooldown_days=5) or force_test:
-                    if line_bot_api:
-                        try:
-                            msg = FlexSendMessage(
-                                alt_text=f"🎯【買點通知】{sname} ({t}) 觸發 {sig_name}",
-                                contents=alert_flex
-                            )
-                            line_bot_api.push_message(l_uid, msg)
-                            logger.info(f"已發送買點推播至 LINE 用戶 {l_uid} 標的 {t}")
-                        except Exception as e:
-                            logger.error(f"發送買點 LINE Push 失敗: {e}")
-                    else:
-                        logger.info(f"[模擬推播] 發送買點通知卡至用戶 {l_uid} 標的 {t}")
-
-                    bot_db.record_alert_log(uid, t, "BPA_BUY_SETUP", close_now)
+                    outbox.append({"user_id": uid, "line_user_id": l_uid, "ticker": t,
+                                   "alert_type": "BPA_BUY_SETUP", "price": close_now, "flex": alert_flex})
                     alerts_triggered += 1
 
     return alerts_triggered
+
+DAILY_PUSH_KEY = ("-", "DAILY_PUSH")  # alert_logs 中代表「今天已推播過」的紀錄
+
+def _build_digest_messages(alerts):
+    """把同一用戶的卡片合併成輪播；LINE 一次推播最多 5 個訊息物件，只計一則額度"""
+    n_stop = sum(a["alert_type"] == "STOP_LOSS_7" for a in alerts)
+    n_buy = len(alerts) - n_stop
+    parts = ([f"浮虧警戒 {n_stop} 檔"] if n_stop else []) + ([f"買點 {n_buy} 檔"] if n_buy else [])
+    alt_text = "📋 今日通知：" + "、".join(parts)
+    # 輪播內的卡片寬度必須一致
+    bubbles = [dict(a["flex"], size="mega") for a in alerts]
+    chunks = [bubbles[i:i + 10] for i in range(0, len(bubbles), 10)][:5]
+    return [FlexSendMessage(alt_text=alt_text, contents={"type": "carousel", "contents": c}) for c in chunks]
+
+def _push_once_today(line_user_id, messages):
+    """
+    推播並回傳是否已送達 LINE。
+    重試金鑰由用戶與日期決定：同一人同一天即使重啟或重試，LINE 也只會送出一則（重複時回 409）。
+    """
+    if not line_bot_api:
+        logger.info(f"[模擬推播] 發送每日通知至用戶 {line_user_id}")
+        return True
+    today = datetime.now(TW_TZ).strftime("%Y-%m-%d")
+    retry_key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"stock-daily:{line_user_id}:{today}"))
+    for attempt in range(3):
+        try:
+            line_bot_api.push_message(line_user_id, messages, retry_key=retry_key)
+            return True
+        except Exception as e:
+            status = getattr(e, "status_code", None)
+            if status == 409:
+                return True
+            logger.error(f"發送每日通知失敗（第 {attempt + 1} 次）: {e}")
+            if status is not None and status < 500:
+                return False  # 內容、對象或額度問題，重試也不會成功
+            time.sleep(5)
+    return False
+
+def run_daily_digest(force_test=False):
+    """收盤後檢查停損與買點，每個用戶每天最多推播一則，回傳推播人數"""
+    outbox = []
+    run_patrol_cycle(outbox, force_test=force_test)
+    run_watchlist_patrol_cycle(outbox, force_test=force_test)
+
+    by_user = {}
+    for a in outbox:
+        by_user.setdefault(a["user_id"], []).append(a)
+
+    pushed = 0
+    for user_id, alerts in by_user.items():
+        if not bot_db.should_send_alert(user_id, *DAILY_PUSH_KEY):
+            continue
+        alerts = alerts[:50]  # 單次推播上限 5 個輪播 × 10 張，其餘留待下一個交易日
+        if not _push_once_today(alerts[0]["line_user_id"], _build_digest_messages(alerts)):
+            continue
+        bot_db.record_alert_log(user_id, *DAILY_PUSH_KEY, 0)
+        for a in alerts:
+            bot_db.record_alert_log(user_id, a["ticker"], a["alert_type"], a["price"])
+        pushed += 1
+    logger.info(f"每日通知完成：{len(outbox)} 項，推播 {pushed} 人。")
+    return pushed
 
 # 第一次 Firestore 拉取已結束（不論成敗）；line_server 啟動時等它，再開始接訊息
 FIRST_PULL_DONE = threading.Event()
@@ -419,33 +487,22 @@ def _pull_from_firestore(market_open):
         FIRST_PULL_DONE.set()
 
 def start_worker_loop(interval_sec=60, force_test=False):
-    """巡邏循環主函數：整合持股停損巡邏與觀察名單買點巡邏"""
-    logger.info(f"盤中風控巡邏 Worker 啟動！巡邏間隔: {interval_sec} 秒 (測試模式: {force_test})")
-    last_watchlist_patrol_ts = 0
-    WATCHLIST_INTERVAL_SEC = 900  # 觀察名單每 15 分鐘（900秒）掃描一次
+    """背景循環主函數：盤中同步 Firestore，收盤後發送每日通知"""
+    logger.info(f"背景巡邏 Worker 啟動！巡邏間隔: {interval_sec} 秒 (測試模式: {force_test})")
+    last_digest_ts = 0
+    DIGEST_RETRY_SEC = 300  # 13:35 起每 5 分鐘補一次到 13:50；已推播過的用戶不會重複收到
 
     while True:
         try:
             market_open = is_market_open(force_test=force_test)
             _pull_from_firestore(market_open)
-            if market_open and not force_test and not is_trading_day():
-                logger.info("今日台股休市或尚無成交，不執行巡邏與推播。")
-            elif market_open:
-                logger.info("執行盤中風控巡邏比對...")
-                triggered_stop = run_patrol_cycle(force_test=force_test)
-                if triggered_stop > 0:
-                    logger.info(f"本次巡邏發出 {triggered_stop} 則停損告警。")
-
-                # 檢查是否達到觀察名單掃描週期
-                now_ts = time.time()
-                if (now_ts - last_watchlist_patrol_ts >= WATCHLIST_INTERVAL_SEC) or force_test:
-                    logger.info("執行觀察名單 BPA 回測買點巡邏比對...")
-                    triggered_buy = run_watchlist_patrol_cycle(force_test=force_test)
-                    if triggered_buy > 0:
-                        logger.info(f"本次觀察名單巡邏發出 {triggered_buy} 則買點通知。")
-                    last_watchlist_patrol_ts = now_ts
-            else:
-                logger.debug("目前非盤中交易時段，休眠中...")
+            digest_due = _is_digest_time() and time.time() - last_digest_ts >= DIGEST_RETRY_SEC
+            if market_open and (digest_due or force_test):
+                if not force_test and not is_trading_day():
+                    logger.info("今日台股休市或查不到成交，不推播。")
+                else:
+                    last_digest_ts = time.time()
+                    run_daily_digest(force_test=force_test)
         except Exception as e:
             logger.error(f"巡邏 Worker 異常: {e}", exc_info=True)
 
@@ -453,6 +510,4 @@ def start_worker_loop(interval_sec=60, force_test=False):
 
 if __name__ == "__main__":
     # 若直接執行預設為強制測試 1 次
-    run_patrol_cycle(force_test=True)
-    run_watchlist_patrol_cycle(force_test=True)
-
+    run_daily_digest(force_test=True)

@@ -53,6 +53,7 @@ def _parse_twse_item(item: dict) -> dict:
     """解析 TWSE MIS msgArray 的單一股票行情項目"""
     ticker = item.get("c", "").strip()
     p_str = item.get("z", "-")
+    is_prev_close = False
 
     # 若最新撮合價 z 為 '-'，fallback 讀取委買、委賣首檔或昨收 y
     if not p_str or p_str == "-":
@@ -64,6 +65,7 @@ def _parse_twse_item(item: dict) -> dict:
             p_str = asks[0]
         else:
             p_str = item.get("y", "-")
+            is_prev_close = True
 
     if not p_str or p_str == "-":
         return None
@@ -88,6 +90,7 @@ def _parse_twse_item(item: dict) -> dict:
         "volume": vol,
         "time": t_str,
         "is_realtime": True,
+        "is_prev_close": is_prev_close,  # 今日尚無成交與掛單，價格為昨收
         "source": "TWSE MIS 官方撮合"
     }
 

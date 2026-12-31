@@ -300,8 +300,8 @@ def build_stop_loss_alert_flex(stock_name, ticker, current_price, cost_price, st
                     "layout": "horizontal",
                     "margin": "sm",
                     "contents": [
-                        {"type": "text", "text": "強制停損線", "size": "sm", "color": "#f87171", "weight": "bold", "flex": 2},
-                        {"type": "text", "text": f"{stop_price:.2f} 元 (-7.0%)", "size": "sm", "color": "#f87171", "weight": "bold", "align": "end", "flex": 3}
+                        {"type": "text", "text": "浮虧警戒線", "size": "sm", "color": "#f87171", "weight": "bold", "flex": 2},
+                        {"type": "text", "text": f"{stop_price:.2f} 元 (-{stop_pct * 100:.1f}%)", "size": "sm", "color": "#f87171", "weight": "bold", "align": "end", "flex": 3}
                     ]
                 },
                 {
@@ -1124,7 +1124,7 @@ def build_watchlist_flex(user_name, items):
                 },
                 {
                     "type": "text",
-                    "text": "⚡ 盤中自動偵測回測 20 EMA / H2 雙重底確認買點",
+                    "text": "⚡ 交易日收盤後檢查買點，符合時主動通知",
                     "size": "xs",
                     "color": "#94a3b8",
                     "margin": "xs"
@@ -1182,12 +1182,13 @@ def build_buy_signal_alert_flex(
     sell_stop: float,
     target_1r: float,
     target_2r: float,
-    inst_status: str = "法人籌碼安全 (未見大額拋售)",
-    conformal_status: str = "Conformal 雜訊合格 (波動受控)",
-    regime_status: str = "🟢 順勢波段環境"
+    inst_status: str = "法人資料未取得",
+    conformal_status: str = "振幅資料不足",
+    regime_status: str = "市況資料未取得",
+    score=None
 ):
     """
-    建立觀察名單觸發高勝率底部回測確認買點的專屬綠色推播 Flex Bubble
+    建立觀察名單買點通知的專屬綠色推播 Flex Bubble
     """
     flex_bubble = {
         "type": "bubble",
@@ -1200,14 +1201,14 @@ def build_buy_signal_alert_flex(
             "contents": [
                 {
                     "type": "text",
-                    "text": "🎯 高勝率買點觸發！",
+                    "text": "🎯 買點通知",
                     "weight": "bold",
                     "size": "lg",
                     "color": "#6ee7b7"
                 },
                 {
                     "type": "text",
-                    "text": "觀察標的回測底部確認，順勢高盈虧比進場機會！",
+                    "text": "系統決策：買進" + (f"（綜合評分 {score} 分）" if score is not None else "") + "｜收盤確認，供次一交易日參考",
                     "size": "xs",
                     "color": "#a7f3d0",
                     "margin": "xs"
@@ -1285,7 +1286,7 @@ def build_buy_signal_alert_flex(
                     "contents": [
                         {
                             "type": "text",
-                            "text": f"🛡️ {inst_status} ｜ 🎯 {conformal_status} ｜ 🌊 {regime_status}",
+                            "text": f"{inst_status} ｜ {conformal_status} ｜ {regime_status}",
                             "size": "xxs",
                             "color": "#6ee7b7",
                             "align": "center",

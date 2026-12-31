@@ -4,6 +4,7 @@
 
 | 版本 | 核心里程碑與重點變更 |
 |:---:|---|
+| **`v3.7.4`** | • **修正推播卡片內容 (`bot_flex.py`, `monitor_worker.py`, `core/indicators.py`)**：停損卡改顯示實際警戒幅度（原固定寫 -7.0%）並註明套用上下限；買點卡只寫查得到的數字，缺法人或市況資料時寫「未取得」，移除「高勝率」「籌碼安全」等無依據文字；新標的改用證交所名稱<br>• **每個帳號每天最多推播一則**：停損與買點於 13:35 收盤後合併成一則輪播卡片，並以 LINE 重試金鑰防止重啟或重試時重複發送<br>• **同一檔 5 天內只通知一次**，今日尚無成交與掛單時不以昨收判斷<br>• **改用收盤價判斷**，與回測採用的收盤確認一致，避免未完成 K 棒造成量縮誤判與掛單價變動<br>• **Cloudflare 定時喚醒 (`cloudflare_worker/keepalive.js`)**：交易時段每 10 分鐘呼叫 Render，避免免費方案休眠造成漏發 |
 | **`v3.7.3`** | • **休市日停止推播 (`core/trading_day.py`, `monitor_worker.py`)**：依證交所開休市日曆與加權指數最後成交日判斷，國定假日與颱風等臨時休市都不執行停損與買點推播<br>• **避免重啟後重複推播 (`bot_db.py`, `firestore_sync.py`)**：推播紀錄同步存到 Firestore，啟動時拉回近 7 天紀錄，冷卻去重不受容器重啟影響 |
 | **`v3.7.2`** | • **修復 Render 雲端讀不到 Firestore、持倉與自選為空的問題 (`requirements.txt`, `monitor_worker.py`)**：補上 `google-cloud-firestore` 套件；第一次成功拉取前，不論是否盤中每分鐘都會嘗試；服務啟動時先等第一次拉取結束（最多 15 秒）再接訊息；同步例外改為寫入警告紀錄。Render 需在 Secret Files 放置 `firebase_key.json` |
 | **`v3.7.1`** | • **修復 LINE Flex Message 非法背景色碼導致降級純文字問題 (`bot_flex.py`)**：新增 `_to_flex_bg_hex()` 將跨時框仲裁橫幅（日K Card 1 與 5分K Card 2）之 CSS `rgba(...)` 轉換為 LINE Flex 規範之 `#RRGGBB` 十六進位深色色碼；移除關鍵價位地圖（Card 3）非現價列之 `'backgroundColor': 'transparent'`，並補齊 5分K Header `time_label` 空字串預設值，根治 LINE Messaging API 回傳 `HTTP 400 invalid property` 退回純文字備援之 Bug<br>• **建立 LINE Flex 圖卡上傳前強制檢查防護機制 (`scripts/verify_flex_before_push.py`, `.git/hooks/pre-push`, `test_bot_logic.py`)**：新增靜態色碼/非空文字遞迴檢查與 LINE 官方 `/v2/bot/message/validate/reply` 線上 Schema 實測腳本，綁定 Git `pre-push` Hook 與單元測試，強制攔截任何未通過 LINE 圖卡驗證之代碼上傳 |

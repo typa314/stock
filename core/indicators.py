@@ -127,6 +127,8 @@ def compute_risk_stop(ticker, cost_price, market="tse", user_pct=None, analysis_
                     pct = min(max_pct, max(min_pct, mult * atr_pct))
                     basis = f"{mult:.0f}×ATR20（日波動 {atr_pct * 100:.2f}%）"
                 # 僅在成功算出波動度時快取；暫時性失敗不鎖住整天的警戒價位
+                if abs(pct - mult * atr_pct) > 1e-9:
+                    basis += f"，套用{'上限' if pct == max_pct else '下限'} {pct * 100:.0f}%"
                 _STOP_LEVEL_CACHE[key] = (pct, basis)
         except Exception as e:
             print(f"  [WARN] {ticker} 波動度停損計算失敗，沿用固定 -7%：{e}")

@@ -354,7 +354,7 @@ def _cmd_buy(user_id: str, tokens: list) -> str:
         f"• 寬幅防守停損 (-{(stop_pct+0.03)*100:.1f}%)：{stop_10:.2f} 元\n"
         f"• 警戒依據：{stop_basis}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🛡️ 系統將於平日盤中自動巡邏風控！\n"
+        f"🛡️ 交易日收盤後會檢查浮虧警戒，每天最多通知一則！\n"
         f"隨時輸入「持倉」即可查看即時損益。"
     )
 
@@ -517,7 +517,7 @@ def _cmd_add_watchlist(user_id: str, cmd: str, tokens: list) -> str:
         f"• 監控模式：多維量化回測底部確認雷達\n"
         f"• 觸發條件：High 2 雙重底 / 20 EMA 支撐回踩 / S1 反轉\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🛡️ 盤中一旦確認高勝率買點，系統將主動推播通知！\n"
+        f"🛡️ 交易日收盤後檢查，符合買點時主動推播！\n"
         f"隨時輸入「自選」或「清單」即可查看追蹤列表。\n"
         f"💡 快捷指令：輸入 -{ticker} 即可隨時取消關注。"
     )
@@ -540,7 +540,7 @@ def _cmd_remove_watchlist(user_id: str, cmd: str, tokens: list) -> str:
     ok = bot_db.remove_from_watchlist(user_id, ticker)
     if ok:
         sync_to_cloud_async()
-        return f"✅ 已成功將【{ticker}】移出觀察清單，停止盤中買點推播！"
+        return f"✅ 已成功將【{ticker}】移出觀察清單，停止買點推播！"
     else:
         return f"⚠️ 您的觀察名單中目前沒有【{ticker}】。"
 
@@ -717,7 +717,7 @@ def _cmd_help() -> str:
         "📌 個股雙時框 (日K+5分K) 輪播：\n"
         "   直接輸入代號，如「2330」或「00708L」（左右滑動切換波段與當沖）\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        "🛡️ 盤中跌破 -7% 停損或觸發高勝率買點時主動通知！"
+        "🛡️ 交易日收盤後檢查浮虧警戒與買點，每天最多通知一則！"
     )
 
 
