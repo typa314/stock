@@ -224,15 +224,26 @@ def build_portfolio_flex(user_name, items, total_pnl, total_pnl_pct):
     return flex_bubble
 
 def build_stop_loss_alert_flex(stock_name, ticker, current_price, cost_price, stop_price, pnl_pct,
-                               stop_pct=0.07, stop_basis="固定 -7%"):
+                               stop_pct=0.07, stop_basis="固定 -7%", shares=None, facts=None, as_of="日期未取得"):
     """
     建立跌破浮虧警戒線的紅色高警戒 Flex Bubble。
 
     stop_pct / stop_basis 由 kline.compute_risk_stop 提供（波動度自適應）。
-    回測實證：固定 -7% 執行停損在本系統訊號下為淨損失，故本卡片定位為風險提示，
-    不再宣稱為必須執行的鐵律。
+    警戒線沒有回測過，本卡片只列事實供檢視部位，不建議賣出或續抱。
+    facts 為 monitor_worker._position_facts 的結果；shares 有值才顯示損益金額。
     """
     diff_pct = (current_price - cost_price) / cost_price * 100
+    facts = facts or {}
+
+    def _row(label, value, color="#ffffff"):
+        return {"type": "box", "layout": "horizontal", "margin": "sm", "contents": [
+            {"type": "text", "text": label, "size": "sm", "color": "#94a3b8", "flex": 2},
+            {"type": "text", "text": value, "size": "sm", "color": color, "align": "end", "flex": 4, "wrap": True}]}
+
+    pnl_rows = []
+    if shares:
+        pnl_rows = [_row("帳面損益", f"{(current_price - cost_price) * shares:+,.0f} 元（{shares:,.0f} 股，未計稅費）",
+                         get_tw_pnl_color(diff_pct))]
 
     flex_bubble = {
         "type": "bubble",
@@ -252,7 +263,7 @@ def build_stop_loss_alert_flex(stock_name, ticker, current_price, cost_price, st
                 },
                 {
                     "type": "text",
-                    "text": f"已跌破 {stop_basis} 計算之警戒線，請重新評估持有理由。",
+                    "text": f"現價低於浮虧警戒線｜{as_of}",
                     "size": "xs",
                     "color": "#fca5a5",
                     "margin": "xs"
@@ -295,6 +306,7 @@ def build_stop_loss_alert_flex(stock_name, ticker, current_price, cost_price, st
                         {"type": "text", "text": f"{current_price:.2f} 元 ({diff_pct:+.2f}%)", "size": "sm", "color": "#22c55e", "weight": "bold", "align": "end", "flex": 3}
                     ]
                 },
+                *pnl_rows,
                 {
                     "type": "box",
                     "layout": "horizontal",
@@ -304,6 +316,10 @@ def build_stop_loss_alert_flex(stock_name, ticker, current_price, cost_price, st
                         {"type": "text", "text": f"{stop_price:.2f} 元 (-{stop_pct * 100:.1f}%)", "size": "sm", "color": "#f87171", "weight": "bold", "align": "end", "flex": 3}
                     ]
                 },
+                {"type": "separator", "margin": "md", "color": "#334155"},
+                _row("系統決策", facts.get("decision", "未取得")),
+                _row("20 日均線", facts.get("ma20", "未取得")),
+                _row("法人", facts.get("inst", "法人資料未取得").removeprefix("法人")),
                 {
                     "type": "box",
                     "layout": "vertical",
@@ -314,7 +330,7 @@ def build_stop_loss_alert_flex(stock_name, ticker, current_price, cost_price, st
                     "contents": [
                         {
                             "type": "text",
-                            "text": f"🛡️ 風控指引：\n已跌破 -{stop_pct * 100:.1f}% 浮虧警戒線（依據 {stop_basis}）。\n回測顯示固定 -7% 立即停損在本系統訊號下反而降低期望報酬，因此本通知不建議機械式砍出；請確認當初的進場理由是否已消失（跌破月線、法人轉賣超、評分掉出 80 分），再決定減碼或退出。",
+                            "text": f"警戒線依據：{stop_basis}。警戒線未經回測，僅供檢視部位。",
                             "size": "xs",
                             "color": "#fca5a5",
                             "wrap": True
@@ -1185,11 +1201,17 @@ def build_buy_signal_alert_flex(
     inst_status: str = "法人資料未取得",
     conformal_status: str = "振幅資料不足",
     regime_status: str = "市況資料未取得",
-    score=None
+    score=None,
+    market_status: str = "未取得",
+    as_of: str = "日期未取得"
 ):
     """
     建立觀察名單買點通知的專屬綠色推播 Flex Bubble
     """
+    is_etf = str(ticker).startswith("00")
+    backtest_note = ("ETF 未納入回測。" if is_etf else
+                     "回測 28 檔個股（80 分門檻）：優勢主要在持有 60 個交易日，不是短線訊號。")
+
     flex_bubble = {
         "type": "bubble",
         "size": "giga",
@@ -1208,8 +1230,9 @@ def build_buy_signal_alert_flex(
                 },
                 {
                     "type": "text",
-                    "text": "系統決策：買進" + (f"（綜合評分 {score} 分）" if score is not None else "") + "｜收盤確認，供次一交易日參考",
+                    "text": "系統決策：買進" + (f"（綜合評分 {score} 分）" if score is not None else "") + f"｜{as_of}，供次一交易日參考",
                     "size": "xs",
+                    "wrap": True,
                     "color": "#a7f3d0",
                     "margin": "xs"
                 }
@@ -1286,7 +1309,7 @@ def build_buy_signal_alert_flex(
                     "contents": [
                         {
                             "type": "text",
-                            "text": f"{inst_status} ｜ {conformal_status} ｜ {regime_status}",
+                            "text": f"{inst_status}\n{conformal_status}\n大盤：{market_status}\n個股：{regime_status}",
                             "size": "xxs",
                             "color": "#6ee7b7",
                             "align": "center",
@@ -1305,7 +1328,7 @@ def build_buy_signal_alert_flex(
                             "type": "box",
                             "layout": "horizontal",
                             "contents": [
-                                {"type": "text", "text": "建議突破買進 (Buy Stop)", "size": "xs", "color": "#94a3b8", "flex": 3},
+                                {"type": "text", "text": "參考突破價 (Buy Stop)", "size": "xs", "color": "#94a3b8", "flex": 3},
                                 {"type": "text", "text": f"{buy_stop:.2f} 元", "size": "xs", "color": "#38bdf8", "weight": "bold", "align": "end", "flex": 2}
                             ]
                         },
@@ -1314,7 +1337,7 @@ def build_buy_signal_alert_flex(
                             "layout": "horizontal",
                             "margin": "xs",
                             "contents": [
-                                {"type": "text", "text": "防守停損線 (Stop Loss)", "size": "xs", "color": "#94a3b8", "flex": 3},
+                                {"type": "text", "text": "參考停損價 (Stop Loss)", "size": "xs", "color": "#94a3b8", "flex": 3},
                                 {"type": "text", "text": f"{sell_stop:.2f} 元", "size": "xs", "color": "#f87171", "weight": "bold", "align": "end", "flex": 2}
                             ]
                         },
@@ -1323,9 +1346,17 @@ def build_buy_signal_alert_flex(
                             "layout": "horizontal",
                             "margin": "xs",
                             "contents": [
-                                {"type": "text", "text": "等距獲利目標 (1R / 2R)", "size": "xs", "color": "#94a3b8", "flex": 3},
+                                {"type": "text", "text": "等距目標價 (1R / 2R)", "size": "xs", "color": "#94a3b8", "flex": 3},
                                 {"type": "text", "text": f"{target_1r:.2f} / {target_2r:.2f} 元", "size": "xs", "color": "#fbbf24", "weight": "bold", "align": "end", "flex": 2}
                             ]
+                        },
+                        {
+                            "type": "text",
+                            "text": f"以上價位未經回測，僅供參考。{backtest_note}",
+                            "size": "xxs",
+                            "color": "#94a3b8",
+                            "margin": "sm",
+                            "wrap": True
                         }
                     ]
                 }

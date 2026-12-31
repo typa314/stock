@@ -107,7 +107,7 @@ def sync_from_firestore(db_path):
             users_ref = db.collection('users').stream()
             
             snapshot_data = {"users": [], "positions": [], "watchlist": [], "alert_logs": []}
-            # 推播冷卻最長 5 天，只拉近 7 天的紀錄
+            # 買點冷卻最長 5 天，只拉近 7 天的紀錄；停損要和上次通知的價格比較，不限天數
             alert_since = (datetime.now(TW_TZ) - timedelta(days=7)).strftime("%Y-%m-%d")
             
             for u_doc in users_ref:
@@ -129,7 +129,12 @@ def sync_from_firestore(db_path):
                     w_data['ticker'] = w_doc.id
                     snapshot_data["watchlist"].append(w_data)
 
-                for a_doc in u_doc.reference.collection('alert_logs').where('alert_date', '>=', alert_since).stream():
+                logs_ref = u_doc.reference.collection('alert_logs')
+                log_docs = {d.id: d for q in (
+                    logs_ref.where('alert_date', '>=', alert_since),
+                    logs_ref.where('alert_type', 'in', ['STOP_LOSS_7', 'STOP_LOSS_RESET']),
+                ) for d in q.stream()}
+                for a_doc in log_docs.values():
                     a_data = a_doc.to_dict()
                     a_data['line_user_id'] = u_doc.id
                     snapshot_data["alert_logs"].append(a_data)

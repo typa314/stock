@@ -15,7 +15,7 @@ import time
 import logging
 from datetime import datetime
 import pandas as pd
-import yfinance as yf
+from core import yf_safe
 
 from core.constants import TW_TZ
 
@@ -58,7 +58,7 @@ def get_market_regime_status(force_refresh: bool = False) -> dict:
     }
 
     try:
-        raw = yf.download("^TWII", period="6mo", progress=False, timeout=8)
+        raw = yf_safe.download("^TWII", period="6mo", progress=False, timeout=8)
         if raw is None or raw.empty:
             _REGIME_CACHE["data"] = (now_ts, fallback_res)
             return fallback_res

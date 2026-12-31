@@ -81,6 +81,56 @@ def _is_last_bar_complete(df):
     now = datetime.now(TW_TZ)
     return pd.Timestamp(df["date"].iloc[-1]).date() < now.date() or (now.hour, now.minute) >= (13, 30)
 
+def _get_analysis(ticker):
+    """取得日線分析結果（60 秒快取）"""
+    with _WORKER_ANALYSIS_LOCK:
+        res = _WORKER_ANALYSIS_CACHE.get(ticker)
+    if res is None:
+        res = analyze_stock(ticker, months=12, generate_html=False, print_report=False)
+        if res and "close_now" in res:
+            with _WORKER_ANALYSIS_LOCK:
+                _WORKER_ANALYSIS_CACHE[ticker] = res
+    return res
+
+def _inst_text(inst_df):
+    """法人近 3 日合計；收盤後不久當日資料還沒公布，所以寫出資料截止日"""
+    if inst_df is None or inst_df.empty or "total" not in inst_df.columns:
+        return "法人資料未取得"
+    last3 = inst_df.tail(3)
+    until = f"（至 {pd.Timestamp(last3['date'].iloc[-1]):%m/%d}）" if "date" in last3.columns else ""
+    return f"法人近{len(last3)}日合計 {int(last3['total'].sum()):+d} 張{until}"
+
+ACTION_NAMES = {"BUY": "買進", "HOLD": "持有", "WAIT": "觀望", "SELL": "賣出"}
+
+def _position_facts(ticker, price):
+    """停損卡要直接列出的系統決策、20 日均線與法人；查不到就寫未取得，不影響通知本身"""
+    facts = {"decision": "未取得", "ma20": "未取得", "inst": "法人資料未取得"}
+    try:
+        res = _get_analysis(ticker) or {}
+        comp = res.get("composite_rating") or {}
+        action = ACTION_NAMES.get(comp.get("action_type"))
+        if action and comp.get("score") is not None:
+            facts["decision"] = f"{action}（{comp['score']} 分）"
+        df = res.get("df")
+        if df is not None and not df.empty and "ma20" in df.columns and pd.notna(df["ma20"].iloc[-1]):
+            ma20 = float(df["ma20"].iloc[-1])
+            facts["ma20"] = f"{'跌破' if price < ma20 else '站上'}（{ma20:.2f} 元）"
+        facts["inst"] = _inst_text(res.get("inst_df"))
+    except Exception as e:
+        logger.warning(f"取得 {ticker} 分析資料失敗，停損卡改寫未取得: {e}")
+    return facts
+
+STOP_LOSS_STEP_PCT = 5.0  # 虧損比上次通知再擴大這麼多個百分點才再通知
+
+def _should_send_stop_loss(user_id, ticker, price, cost):
+    """第一次跌破要通知；之後虧損再擴大才通知。回到警戒線之上後重新計算，但 5 天內不重複"""
+    last = bot_db.get_last_alert(user_id, ticker, ("STOP_LOSS_7", "STOP_LOSS_RESET"))
+    if last is None:
+        return True
+    if last["alert_type"] == "STOP_LOSS_RESET":
+        return bot_db.should_send_alert(user_id, ticker, "STOP_LOSS_7", cooldown_days=5)
+    return (last["trigger_price"] - price) / cost * 100 >= STOP_LOSS_STEP_PCT - 1e-9
+
 def is_market_open(force_test=False):
     """判斷當前是否為台股開盤時段 (平日 09:00 ~ 13:50，嚴格鎖定台股 GMT+8 時區；13:30 後留給收盤買點掃描)"""
     if force_test:
@@ -159,6 +209,10 @@ def run_patrol_cycle(outbox, force_test=False):
                         with _WORKER_PRICE_LOCK:
                             _WORKER_PRICE_CACHE[t] = p_val
 
+    now = datetime.now(TW_TZ)
+    as_of = f"{now:%m/%d} 收盤" if (now.hour, now.minute) >= (13, 30) else f"{now:%m/%d %H:%M} 盤中"
+    facts_by_ticker = {}
+
     # 逐一檢查持倉是否跌破停損線
     for p in active_positions:
         t = p["ticker"]
@@ -178,20 +232,26 @@ def run_patrol_cycle(outbox, force_test=False):
 
         # 判定是否跌破浮虧警戒線
         if cur_p <= stop_7:
-            # 同一檔 5 天內只通知一次，避免長期虧損的持倉每天重複告警
-            if bot_db.should_send_alert(user_id, t, "STOP_LOSS_7", cooldown_days=5):
+            if _should_send_stop_loss(user_id, t, cur_p, cost_p):
                 diff_pct = (cur_p - cost_p) / cost_p * 100
                 logger.warning(f"⚠️ 觸發浮虧警戒！用戶 {line_user_id} 標的 {t} 現價 {cur_p} 跌破警戒線 {stop_7}（-{stop_pct*100:.1f}%，依據 {stop_basis}）({diff_pct:.2f}%)")
 
                 sname = _display_name(t, mkt, sname)
+                if t not in facts_by_ticker:
+                    facts_by_ticker[t] = _position_facts(t, cur_p)
                 alert_flex = bot_flex.build_stop_loss_alert_flex(
                     sname, t, cur_p, cost_p, stop_7, diff_pct,
-                    stop_pct=stop_pct, stop_basis=stop_basis
+                    stop_pct=stop_pct, stop_basis=stop_basis,
+                    shares=p.get("shares"), facts=facts_by_ticker[t], as_of=as_of
                 )
 
                 outbox.append({"user_id": user_id, "line_user_id": line_user_id, "ticker": t,
                                "alert_type": "STOP_LOSS_7", "price": cur_p, "flex": alert_flex})
                 alerts_triggered += 1
+        else:
+            last = bot_db.get_last_alert(user_id, t, ("STOP_LOSS_7", "STOP_LOSS_RESET"))
+            if last and last["alert_type"] == "STOP_LOSS_7":
+                bot_db.record_alert_log(user_id, t, "STOP_LOSS_RESET", cur_p)
 
     return alerts_triggered
 
@@ -207,13 +267,7 @@ def check_bottom_confirmation_signals(ticker, market="tse", analysis_res=None):
         if analysis_res is not None:
             res = analysis_res
         else:
-            with _WORKER_ANALYSIS_LOCK:
-                res = _WORKER_ANALYSIS_CACHE.get(ticker)
-            if res is None:
-                res = analyze_stock(ticker, months=12, generate_html=False, print_report=False)
-                if res and "close_now" in res:
-                    with _WORKER_ANALYSIS_LOCK:
-                        _WORKER_ANALYSIS_CACHE[ticker] = res
+            res = _get_analysis(ticker)
 
         df = res.get("df")
         bpa_res = res.get("bpa_res", {})
@@ -276,9 +330,13 @@ def check_bottom_confirmation_signals(ticker, market="tse", analysis_res=None):
         regime_status = regime_info.get("regime_name", "市況資料未取得") if regime_info else "市況資料未取得"
 
         # ── 籌碼與波動標籤（只寫查得到的數字，沒有資料就寫沒有）──
-        inst_status = "法人資料未取得"
-        if inst_df is not None and not inst_df.empty and "total" in inst_df.columns:
-            inst_status = f"法人近3日合計 {int(inst_df['total'].tail(3).sum()):+d} 張"
+        inst_status = _inst_text(inst_df)
+        mkt_regime = res.get("market_regime") or {}
+        twii, twii_ma60 = mkt_regime.get("twii_close"), mkt_regime.get("twii_ma60")
+        market_status = "未取得"
+        if twii and twii_ma60:  # 查詢失敗時為 0
+            market_status = ("空方承壓" if mkt_regime.get("is_market_bear") else "未達空方條件") + \
+                f"（指數在季線{'上' if twii >= twii_ma60 else '下'}）"
 
         conformal_status = "振幅資料不足"
         if len(df) >= 5 and "high" in df.columns and "low" in df.columns and "close" in df.columns and atr20_d > 0:
@@ -323,8 +381,13 @@ def check_bottom_confirmation_signals(ticker, market="tse", analysis_res=None):
             sig_name = "🔨 回測 S1 支撐"
             sig_desc = f"當日最低 {today_low:.2f} 元回測 S1（{s1:.2f} 元），現價 {close_now:.2f} 元。"
         else:
-            sig_name = "🟢 系統建議買進" + (f"（綜合評分 {comp_score}）" if comp_score is not None else "")
-            sig_desc = (comp or {}).get("action_sub") or "綜合評分達買進門檻。"
+            bpa_name = {"AIL": "偏多", "AIS": "偏空"}.get(always_code, "區間")
+            sig_name = "🟢 綜合評分達買進門檻"
+            sig_desc = f"BPA 結構{bpa_name}，現價與 20 EMA（{ema20_val:.2f} 元）差 {(close_now / ema20_val - 1) * 100:+.1f}%。"
+
+        as_of = "日期未取得"
+        if "date" in df.columns:
+            as_of = f"{pd.Timestamp(df['date'].iloc[-1]):%m/%d} " + ("收盤" if _is_last_bar_complete(df) else "盤中")
 
         return {
             "triggered": True,
@@ -340,7 +403,9 @@ def check_bottom_confirmation_signals(ticker, market="tse", analysis_res=None):
             "market": market,
             "inst_status": inst_status,
             "conformal_status": conformal_status,
-            "regime_status": regime_status
+            "regime_status": regime_status,
+            "market_status": market_status,
+            "as_of": as_of
         }
     except Exception as e:
         logger.error(f"檢查標的 {ticker} 回測買點信號異常: {e}")
@@ -395,7 +460,9 @@ def run_watchlist_patrol_cycle(outbox, force_test=False):
                 inst_status=sig.get("inst_status", "法人資料未取得"),
                 conformal_status=sig.get("conformal_status", "振幅資料不足"),
                 regime_status=sig.get("regime_status", "市況資料未取得"),
-                score=sig.get("score")
+                score=sig.get("score"),
+                market_status=sig.get("market_status", "未取得"),
+                as_of=sig.get("as_of", "日期未取得")
             )
 
             for u in user_items:

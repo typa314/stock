@@ -5,6 +5,7 @@
 import time
 import requests
 import yfinance as yf
+from core import yf_safe
 import pandas as pd
 from datetime import datetime
 from dateutil.relativedelta import relativedelta
@@ -85,7 +86,7 @@ def fetch_from_yfinance(sym, months):
     end   = datetime.now(TW_TZ)
     start = end - relativedelta(months=months)
     try:
-        raw = yf.download(sym,
+        raw = yf_safe.download(sym,
                     start=start.strftime("%Y-%m-%d"),
                     end=end.strftime("%Y-%m-%d"),
                     progress=False)

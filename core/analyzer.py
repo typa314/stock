@@ -10,7 +10,7 @@ import sys
 import argparse
 import pandas as pd
 import numpy as np
-import yfinance as yf
+from core import yf_safe
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
@@ -571,10 +571,10 @@ def analyze_stock_5m(ticker, days=3, custom_name=None):
     stock_name = custom_name if custom_name else auto_name
 
     sym = f"{ticker}.TW" if market == "tse" else f"{ticker}.TWO"
-    raw = yf.download(sym, interval="5m", period=f"{days}d", progress=False)
+    raw = yf_safe.download(sym, interval="5m", period=f"{days}d", progress=False)
     if raw is None or raw.empty:
         sym_alt = f"{ticker}.TWO" if market == "tse" else f"{ticker}.TW"
-        raw = yf.download(sym_alt, interval="5m", period=f"{days}d", progress=False)
+        raw = yf_safe.download(sym_alt, interval="5m", period=f"{days}d", progress=False)
     if raw is None or raw.empty:
         raise ValueError(f"無法取得 {ticker} 的 5 分鐘 K 線數據。")
 

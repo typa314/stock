@@ -3,7 +3,7 @@
 三大法人與 VPA 量能籌碼動態，整合為 0~100 綜合評分與星級／文字徽章。
 """
 import pandas as pd
-import yfinance as yf
+from core import yf_safe
 from core.market_regime import get_market_regime_status
 
 
@@ -65,10 +65,10 @@ def evaluate_composite_rating(df, bpa_res, vol_eval, inst_df, fundamentals, tick
     else:
         try:
             sym = f"{ticker}.TW" if market == "tse" else f"{ticker}.TWO"
-            raw = yf.download(sym, period="15mo", progress=False)
+            raw = yf_safe.download(sym, period="15mo", progress=False)
             if raw is None or raw.empty:
                 sym_alt = f"{ticker}.TWO" if market == "tse" else f"{ticker}.TW"
-                raw = yf.download(sym_alt, period="15mo", progress=False)
+                raw = yf_safe.download(sym_alt, period="15mo", progress=False)
             if raw is not None and not raw.empty:
                 if isinstance(raw.columns, pd.MultiIndex):
                     raw.columns = [col[0].lower() for col in raw.columns]

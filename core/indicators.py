@@ -120,7 +120,7 @@ def compute_risk_stop(ticker, cost_price, market="tse", user_pct=None, analysis_
                     mult = 2.0
                     min_pct, max_pct = 0.05, 0.08
                     pct = min(max_pct, max(min_pct, mult * atr_pct))
-                    basis = f"2×ATR20（熊市防禦收縮，日波動 {atr_pct * 100:.2f}%）"
+                    basis = f"2×ATR20（大盤熊市防禦收縮，日波動 {atr_pct * 100:.2f}%）"
                 else:
                     mult = STOP_ATR_MULT
                     min_pct, max_pct = STOP_PCT_MIN, STOP_PCT_MAX

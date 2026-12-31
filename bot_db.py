@@ -252,6 +252,18 @@ def should_send_alert(user_id, ticker, alert_type, alert_date=None, db_path=None
             """, (user_id, str(ticker).strip(), alert_type, start_date_str, today_str))
         return cursor.fetchone() is None
 
+def get_last_alert(user_id, ticker, alert_types, db_path=None):
+    """取得該用戶該標的在指定類型中最近一筆告警（含 alert_type、trigger_price、alert_date），沒有則回 None。
+    同一天有多種類型時依類型名稱排序：重啟後由 Firestore 匯回的 id 不代表先後，不能拿來判斷"""
+    marks = ",".join("?" * len(alert_types))
+    with get_connection(db_path) as conn:
+        row = conn.execute(f"""
+        SELECT alert_type, trigger_price, alert_date FROM alert_logs
+        WHERE user_id = ? AND ticker = ? AND alert_type IN ({marks})
+        ORDER BY alert_date DESC, alert_type ASC, id DESC LIMIT 1
+        """, (user_id, str(ticker).strip(), *alert_types)).fetchone()
+        return dict(row) if row else None
+
 def record_alert_log(user_id, ticker, alert_type, trigger_price, alert_date=None, db_path=None):
     """記錄已發出的告警"""
     today_str = alert_date or datetime.now(TW_TZ).strftime("%Y-%m-%d")

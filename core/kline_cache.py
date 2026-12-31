@@ -15,7 +15,7 @@ import logging
 from datetime import datetime, timedelta
 from dateutil.relativedelta import relativedelta
 import pandas as pd
-import yfinance as yf
+from core import yf_safe
 
 from core.constants import TW_TZ
 from bot_db import get_connection, DEFAULT_DB_PATH
@@ -98,10 +98,10 @@ def _fetch_yfinance_bars(ticker: str, market: str, start_str: str, end_str: str)
     """透過 yfinance 抓取指定日期範圍的歷史日K (排除今日盤中未定盤棒)"""
     sym = f"{ticker}.TW" if market == "tse" else f"{ticker}.TWO"
     try:
-        raw = yf.download(sym, start=start_str, end=end_str, progress=False, timeout=10)
+        raw = yf_safe.download(sym, start=start_str, end=end_str, progress=False, timeout=10)
         if raw is None or raw.empty:
             alt_sym = f"{ticker}.TWO" if market == "tse" else f"{ticker}.TW"
-            raw = yf.download(alt_sym, start=start_str, end=end_str, progress=False, timeout=10)
+            raw = yf_safe.download(alt_sym, start=start_str, end=end_str, progress=False, timeout=10)
         if raw is None or raw.empty:
             return []
 

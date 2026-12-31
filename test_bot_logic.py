@@ -727,24 +727,109 @@ class TestLineBotCore(unittest.TestCase):
                     monitor_worker.start_worker_loop(interval_sec=60)
             self.assertEqual(digest.call_count, buy_calls, hm)
 
-    def test_20_stop_alert_cooldown_five_days(self):
-        """同一檔停損 4 天前通知過就不再發，5 天前的可以再發"""
+    def test_20_stop_alert_only_when_loss_widens(self):
+        """停損通知過後，虧損再擴大 5 個百分點才再通知；回到警戒線上會重新計算，但 5 天內不重複"""
         from datetime import datetime as _dt, timedelta as _td
         import monitor_worker
         from unittest.mock import patch
-        pos = [{"ticker": "2330", "cost_price": 1000.0, "stop_loss_pct": -10.0, "user_id": 1, "line_user_id": "U_test"}]
-        real = bot_db.should_send_alert
-        for days, sent in ((4, 0), (5, 1)):
-            db = os.path.join(self.test_dir, f"cool{days}.db")
+        ago = lambda d: (_dt.now(monitor_worker.TW_TZ) - _td(days=d)).strftime("%Y-%m-%d")
+        S, R = "STOP_LOSS_7", "STOP_LOSS_RESET"
+        cases = [  # (既有紀錄, 現價, 預期通知數, 預期最後一筆類型)；成本 1000、警戒線 900
+            ([], 850.0, 1, None),
+            ([(S, 800.0, 30)], 800.0, 0, S),   # 超過 5 天但沒有擴大
+            ([(S, 800.0, 30)], 751.0, 0, S),   # 擴大 4.9 個百分點
+            ([(S, 800.0, 1)], 750.0, 1, S),    # 擴大 5 個百分點，隔天就要通知
+            ([(S, 800.0, 30)], 950.0, 0, R),   # 回到警戒線上，記錄重新計算
+            ([(S, 800.0, 30), (R, 950.0, 2)], 890.0, 1, R),
+            ([(S, 890.0, 3), (R, 950.0, 2)], 890.0, 0, R),
+            ([(S, 800.0, 30), (S, 800.0, 6), (R, 950.0, 6)], 800.0, 0, S),  # 同一天兩種都有，以通知為準
+        ]
+        for n, (logs, price, sent, last_type) in enumerate(cases):
+            db = os.path.join(self.test_dir, f"stop{n}.db")
             bot_db.init_db(db)
             uid = bot_db.get_or_create_user("U_test", db_path=db)["id"]
-            day = (_dt.now(monitor_worker.TW_TZ) - _td(days=days)).strftime("%Y-%m-%d")
-            bot_db.record_alert_log(uid, "2330", "STOP_LOSS_7", 800.0, day, db_path=db)
-            with patch("monitor_worker.bot_db.get_all_active_positions", return_value=[dict(pos[0], user_id=uid)]), \
-                 patch("monitor_worker.bot_db.should_send_alert", side_effect=lambda *a, **k: real(*a, db_path=db, **k)), \
+            for kind, p, days in logs:
+                bot_db.record_alert_log(uid, "2330", kind, p, ago(days), db_path=db)
+            pos = {"ticker": "2330", "cost_price": 1000.0, "stop_loss_pct": -10.0, "user_id": uid,
+                   "line_user_id": "U_test", "shares": 1000}
+            with patch.object(bot_db, "DEFAULT_DB_PATH", db), \
+                 patch("monitor_worker.bot_db.get_all_active_positions", return_value=[pos]), \
+                 patch("monitor_worker._get_analysis", side_effect=RuntimeError("no data")), \
                  patch("monitor_worker._WORKER_PRICE_CACHE", {}), \
-                 patch("monitor_worker.fetch_realtime_bar", return_value={"close": 800.0}):
-                self.assertEqual(monitor_worker.run_patrol_cycle([]), sent, days)
+                 patch("monitor_worker.fetch_realtime_bar", return_value={"close": price}):
+                self.assertEqual(monitor_worker.run_patrol_cycle([]), sent, n)
+                last = bot_db.get_last_alert(uid, "2330", (S, R))
+            self.assertEqual(last and last["alert_type"], last_type, n)
+
+    def test_22_alert_cards_do_not_overclaim(self):
+        """停損卡直接列出決策、均線、法人；兩張卡的價位都要註明未經回測"""
+        import pandas as pd
+        import monitor_worker
+        from unittest.mock import patch
+        res = {"composite_rating": {"score": 52, "action_type": "WAIT"}, "df": pd.DataFrame({"ma20": [70.5]}),
+               "inst_df": pd.DataFrame({"date": pd.to_datetime(["2026-12-28", "2026-12-29", "2026-12-30"]), "total": [-100, 25, -50]})}
+        with patch("monitor_worker._get_analysis", return_value=res):
+            facts = monitor_worker._position_facts("1234", 63.0)
+        card = bot_flex.build_stop_loss_alert_flex("測試", "1234", 63.0, 100.0, 92.0, -37.0, stop_pct=0.08,
+                                                   stop_basis="2×ATR20", shares=1000, facts=facts, as_of="01/04 收盤")
+        text = json.dumps(card, ensure_ascii=False)
+        for want in ("觀望（52 分）", "跌破（70.50 元）", "近3日合計 -125 張（至 12/30）", "-37,000 元", "01/04 收盤", "未經回測"):
+            self.assertIn(want, text)
+        for bad in ("固定 -7%", "機械式砍出", "80 分"):
+            self.assertNotIn(bad, text)
+        args = ("n", "d", 100.0, 101.0, 94.0, 107.0, 114.0)
+        buy = json.dumps(bot_flex.build_buy_signal_alert_flex("測試", "1234", *args, market_status="空方承壓", as_of="01/04 收盤"), ensure_ascii=False)
+        etf = json.dumps(bot_flex.build_buy_signal_alert_flex("測試", "0050", *args), ensure_ascii=False)
+        for want in ("參考突破價", "未經回測", "大盤：空方承壓", "60 個交易日", "01/04 收盤"):
+            self.assertIn(want, buy)
+        self.assertNotIn("建議突破買進", buy)
+        self.assertIn("ETF 未納入回測", etf)
+        self.assertNotIn("28 檔", etf)
+
+    def test_23_firestore_pull_keeps_old_stop_loss_logs(self):
+        """重啟拉回紀錄時，7 天前的停損紀錄也要拉回，兩個查詢重疊的文件不可重複"""
+        import firestore_sync
+        from unittest.mock import patch, MagicMock
+        doc = lambda i, **d: MagicMock(id=i, to_dict=lambda d=d: dict(d))
+        old = doc("a", ticker="2330", alert_type="STOP_LOSS_7", trigger_price=800.0, alert_date="2026-01-05")
+        new = doc("b", ticker="2454", alert_type="STOP_LOSS_7", trigger_price=700.0, alert_date="2026-12-30")
+        logs = MagicMock()
+        logs.where.side_effect = lambda f, op, v: MagicMock(stream=lambda: [new] if f == "alert_date" else [old, new])
+        empty = MagicMock(stream=lambda: [])
+        user = doc(self.user_id)
+        user.reference.collection.side_effect = lambda n: logs if n == "alert_logs" else empty
+        meta = MagicMock(exists=True, to_dict=lambda: {"last_updated_str": "2026-12-31 00:00:00"})
+        db = MagicMock()
+        db.collection.side_effect = lambda n: MagicMock(stream=lambda: [user]) if n == "users" else \
+            MagicMock(document=lambda _: MagicMock(get=lambda: meta))
+        with patch("firestore_sync._get_firestore_client", return_value=db), patch.object(firestore_sync, "_last_sync_time", None), \
+             patch("bot_db.import_db_snapshot") as imp:
+            self.assertTrue(firestore_sync.sync_from_firestore(self.test_db))
+        self.assertEqual([a["ticker"] for a in imp.call_args[0][0]["alert_logs"]], ["2454", "2330"])
+
+    def test_24_yfinance_download_is_serialized(self):
+        """yfinance 用共用變數存結果，同時下載會拿到別檔資料；所有下載都要經過同一個鎖"""
+        import glob
+        import re
+        import time as _t
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        from core import yf_safe
+        shared = {}
+
+        def _fake(sym, **k):
+            shared["r"] = sym
+            _t.sleep(0.01)
+            return shared["r"]
+
+        syms = [str(i) for i in range(24)]
+        with patch("yfinance.download", side_effect=_fake), ThreadPoolExecutor(6) as pool:
+            self.assertEqual(list(pool.map(yf_safe.download, syms)), syms)
+        root = os.path.dirname(os.path.abspath(__file__))
+        for path in glob.glob(os.path.join(root, "core", "*.py")) + [os.path.join(root, f) for f in ("line_server.py", "monitor_worker.py", "bot_flex.py")]:
+            if os.path.basename(path) != "yf_safe.py":
+                with open(path, encoding="utf-8") as f:
+                    self.assertIsNone(re.search(r"(?<!\w)yf\.download\(", f.read()), path)
 
     def test_21_one_push_per_user_per_day(self):
         """停損與買點合併成一則；失敗可重試，成功後當天不再發"""
