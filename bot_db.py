@@ -262,6 +262,18 @@ def record_alert_log(user_id, ticker, alert_type, trigger_price, alert_date=None
         VALUES (?, ?, ?, ?, ?)
         """, (user_id, str(ticker).strip(), alert_type, float(trigger_price), today_str))
         conn.commit()
+        row = cursor.execute("SELECT line_user_id FROM users WHERE id = ?", (user_id,)).fetchone()
+
+    # 雲端容器重啟會清空 SQLite，推播紀錄也要存到 Firestore，否則會重複推播
+    if row:
+        try:
+            import firestore_sync
+            t = str(ticker).strip()
+            firestore_sync.trigger_delta_write('alert_logs', row["line_user_id"], f"{t}_{alert_type}_{today_str}", {
+                'ticker': t, 'alert_type': alert_type, 'trigger_price': float(trigger_price), 'alert_date': today_str
+            })
+        except Exception:
+            pass
 
 # ── 觀察名單 (Watchlist) 管理 ──────────────────────────────
 def add_to_watchlist(line_user_id, ticker, stock_name=None, note=None, max_limit=None, db_path=None):
@@ -471,6 +483,21 @@ def import_db_snapshot(data, db_path=None):
             ))
             if cursor.rowcount > 0:
                 stats["watchlist"] += 1
+
+        # 4. 推播紀錄（同用戶、標的、類型、日期已存在就不重複寫入）
+        for a in data.get("alert_logs", []):
+            local_uid = id_map.get(a.get("user_id")) or line_uid_map.get(a.get("line_user_id"))
+            key = (local_uid, a.get("ticker"), a.get("alert_type"), a.get("alert_date"))
+            if not all(key):
+                stats["skipped"] += 1
+                continue
+            cursor.execute("""
+            INSERT INTO alert_logs (user_id, ticker, alert_type, alert_date, trigger_price)
+            SELECT ?, ?, ?, ?, ?
+            WHERE NOT EXISTS (
+                SELECT 1 FROM alert_logs WHERE user_id = ? AND ticker = ? AND alert_type = ? AND alert_date = ?
+            )
+            """, key + (float(a.get("trigger_price") or 0),) + key)
 
         conn.commit()
     return stats

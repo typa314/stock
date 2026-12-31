@@ -607,5 +607,77 @@ class TestLineBotCore(unittest.TestCase):
         with open(req_path, encoding="utf-8") as f:
             self.assertIn("google-cloud-firestore", f.read())
 
+    def test_13_alert_log_survives_restart(self):
+        """推播紀錄要存到雲端；空資料庫匯回後，同一則不得再推播"""
+        from unittest.mock import patch
+        uid = bot_db.get_or_create_user(self.user_id, db_path=self.test_db)["id"]
+        with patch("firestore_sync.trigger_delta_write") as mock_write:
+            bot_db.record_alert_log(uid, "2330", "BPA_BUY_SETUP", 1000.0, "2026-12-30", db_path=self.test_db)
+        kind, line_uid, doc_id, payload = mock_write.call_args[0]
+        self.assertEqual((kind, line_uid, doc_id), ("alert_logs", self.user_id, "2330_BPA_BUY_SETUP_2026-12-30"))
+
+        # 模擬容器重啟：全新資料庫，前面多塞一個用戶讓自增 id 錯開
+        new_db = os.path.join(self.test_dir, "restarted.db")
+        bot_db.init_db(new_db)
+        bot_db.get_or_create_user("U_other", db_path=new_db)
+        snap = {"users": [{"line_user_id": self.user_id}], "alert_logs": [dict(payload, line_user_id=line_uid)]}
+        self.assertTrue(bot_db.import_db_snapshot(snap, db_path=new_db))
+        self.assertTrue(bot_db.import_db_snapshot(snap, db_path=new_db))
+        new_uid = bot_db.get_or_create_user(self.user_id, db_path=new_db)["id"]
+        self.assertFalse(bot_db.should_send_alert(new_uid, "2330", "BPA_BUY_SETUP", "2026-12-31", new_db, cooldown_days=5))
+        self.assertTrue(bot_db.should_send_alert(new_uid, "2330", "STOP_LOSS_7", "2026-12-30", new_db))
+        with bot_db.get_connection(new_db) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM alert_logs").fetchone()[0], 1)
+
+    def test_14_is_trading_day_rules(self):
+        """排定休市、臨時休市、資料來源失效時的判斷"""
+        from datetime import datetime as _dt
+        from unittest.mock import patch
+        import core.trading_day as td
+        today = _dt.now(td.TW_TZ).strftime("%Y-%m-%d")
+        cases = [  # (日曆休市日, 指數最後成交日, 預期)
+            ({today}, today, False),
+            ({"2000-01-01"}, today, True),
+            ({"2000-01-01"}, "2000-01-03", False),
+            ({"2000-01-01"}, None, False),
+            (None, today, True),
+            (None, None, False),
+        ]
+        for closed, last_trade, expected in cases:
+            with patch.object(td, "_open_confirmed_date", None), \
+                 patch.object(td, "_fetch_closed_dates", return_value=closed), \
+                 patch.object(td, "_fetch_last_trade_date", return_value=last_trade):
+                self.assertEqual(td.is_trading_day(), expected, (closed, last_trade))
+
+    def test_15_calendar_keeps_listed_trading_days_open(self):
+        """日曆中的「開始交易日／最後交易日」有開盤，不可當成休市"""
+        from unittest.mock import patch, MagicMock
+        import core.trading_day as td
+        rows = [["2027-01-01", "中華民國開國紀念日", ""], ["2027-01-04", "國曆新年開始交易日", ""],
+                ["2027-02-01", "農曆春節前最後交易日", ""], ["2027-02-02", "市場無交易，僅辦理結算交割作業。", ""]]
+        resp = MagicMock()
+        resp.json.return_value = {"data": rows}
+        with patch.object(td, "_closed_dates_by_year", {}), patch.object(td.requests, "get", return_value=resp):
+            self.assertEqual(td._fetch_closed_dates(2027), {"2027-01-01", "2027-02-02"})
+
+    def test_16_no_patrol_on_market_holiday(self):
+        """盤中時段但今日休市：停損與買點巡邏都不得執行"""
+        import monitor_worker
+        from unittest.mock import patch
+
+        class _StopLoop(BaseException):
+            pass
+
+        for trading, expected_calls in ((False, 0), (True, 1)):
+            with patch("monitor_worker.is_market_open", return_value=True), \
+                 patch("monitor_worker.is_trading_day", return_value=trading), \
+                 patch("monitor_worker._pull_from_firestore"), \
+                 patch("monitor_worker.time.sleep", side_effect=_StopLoop), \
+                 patch("monitor_worker.run_patrol_cycle", return_value=0) as stop_patrol, \
+                 patch("monitor_worker.run_watchlist_patrol_cycle", return_value=0) as buy_patrol:
+                with self.assertRaises(_StopLoop):
+                    monitor_worker.start_worker_loop(interval_sec=60)
+            self.assertEqual((stop_patrol.call_count, buy_patrol.call_count), (expected_calls,) * 2)
+
 if __name__ == "__main__":
     unittest.main()

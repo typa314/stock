@@ -41,7 +41,7 @@ def _get_firestore_client():
 def trigger_delta_write(collection_type, line_user_id, doc_id, data_dict):
     """
     增量寫入 Firestore，並更新 system/metadata
-    collection_type: 'users', 'positions', 'watchlist'
+    collection_type: 'users', 'positions', 'watchlist', 'alert_logs'
     """
     db = _get_firestore_client()
     if not db:
@@ -62,6 +62,10 @@ def trigger_delta_write(collection_type, line_user_id, doc_id, data_dict):
             doc_ref = db.collection('users').document(line_user_id).collection('positions').document(doc_id)
         elif collection_type == 'watchlist':
             doc_ref = db.collection('users').document(line_user_id).collection('watchlist').document(doc_id)
+        elif collection_type == 'alert_logs':
+            # 推播紀錄只在節點重啟時需要，不更新 metadata，避免每次推播都觸發全量拉取
+            db.collection('users').document(line_user_id).collection('alert_logs').document(doc_id).set(data)
+            return
         else:
             return
 
@@ -102,7 +106,9 @@ def sync_from_firestore(db_path):
             # 因為機器人資料量極小，全拉取也在幾十次 Read 內，滿足免費用量
             users_ref = db.collection('users').stream()
             
-            snapshot_data = {"users": [], "positions": [], "watchlist": []}
+            snapshot_data = {"users": [], "positions": [], "watchlist": [], "alert_logs": []}
+            # 推播冷卻最長 5 天，只拉近 7 天的紀錄
+            alert_since = (datetime.now(TW_TZ) - timedelta(days=7)).strftime("%Y-%m-%d")
             
             for u_doc in users_ref:
                 u_data = u_doc.to_dict()
@@ -122,6 +128,11 @@ def sync_from_firestore(db_path):
                     w_data['line_user_id'] = u_doc.id
                     w_data['ticker'] = w_doc.id
                     snapshot_data["watchlist"].append(w_data)
+
+                for a_doc in u_doc.reference.collection('alert_logs').where('alert_date', '>=', alert_since).stream():
+                    a_data = a_doc.to_dict()
+                    a_data['line_user_id'] = u_doc.id
+                    snapshot_data["alert_logs"].append(a_data)
 
             # 匯入本地
             import bot_db

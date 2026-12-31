@@ -27,6 +27,7 @@ load_dotenv(os.path.join(current_dir, ".env"))
 import bot_db
 import bot_flex
 from kline import get_info, fetch_realtime_bar, analyze_stock, compute_risk_stop
+from core.trading_day import is_trading_day
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("monitor_worker")
@@ -427,7 +428,9 @@ def start_worker_loop(interval_sec=60, force_test=False):
         try:
             market_open = is_market_open(force_test=force_test)
             _pull_from_firestore(market_open)
-            if market_open:
+            if market_open and not force_test and not is_trading_day():
+                logger.info("今日台股休市或尚無成交，不執行巡邏與推播。")
+            elif market_open:
                 logger.info("執行盤中風控巡邏比對...")
                 triggered_stop = run_patrol_cycle(force_test=force_test)
                 if triggered_stop > 0:

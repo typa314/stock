@@ -367,6 +367,7 @@ python -X utf8 test_bot_logic.py
 本專案遵循 [語意化版本 2.0.0 (SemVer)](https://semver.org/lang/zh-TW/) 規範，使用 Git Tags 進行正式發布管理。
 | 版本 | 核心功能大綱 |
 |:---:|---|
+| **`v3.7.3`** | 休市日停止推播；推播紀錄存到 Firestore，重啟後不重複推播 |
 | **`v3.7.2`** | 修復 Render 雲端未接上 Firestore，啟動時即拉回持倉與自選 |
 | **`v3.7.1`** | 修復 LINE Flex 圖卡 `rgba`/`transparent` 色碼錯誤與 Pre-Push 官方 API 強制驗證防護 |
 | **`v3.7.0`** | Cloud-Native Firestore 雙節點增量同步架構與熱遷移機制 |
