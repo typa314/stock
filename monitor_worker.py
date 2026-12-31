@@ -401,6 +401,22 @@ def run_watchlist_patrol_cycle(force_test=False):
 
     return alerts_triggered
 
+# 第一次 Firestore 拉取已結束（不論成敗）；line_server 啟動時等它，再開始接訊息
+FIRST_PULL_DONE = threading.Event()
+
+def _pull_from_firestore(market_open):
+    """盤中每輪比對並拉回 Firestore 變動；非盤中只在尚未成功拉過時才拉。失敗只記錄，不中斷巡邏"""
+    try:
+        import firestore_sync
+        if not market_open and firestore_sync._last_sync_time:
+            return
+        if firestore_sync.sync_from_firestore(bot_db.DEFAULT_DB_PATH):
+            logger.info("已從 Firestore 同步最新的雙節點變動資料。")
+    except Exception as e:
+        logger.warning(f"Firestore 同步失敗: {e}")
+    finally:
+        FIRST_PULL_DONE.set()
+
 def start_worker_loop(interval_sec=60, force_test=False):
     """巡邏循環主函數：整合持股停損巡邏與觀察名單買點巡邏"""
     logger.info(f"盤中風控巡邏 Worker 啟動！巡邏間隔: {interval_sec} 秒 (測試模式: {force_test})")
@@ -409,14 +425,9 @@ def start_worker_loop(interval_sec=60, force_test=False):
 
     while True:
         try:
-            if is_market_open(force_test=force_test):
-                try:
-                    import firestore_sync
-                    if firestore_sync.sync_from_firestore(bot_db.DEFAULT_DB_PATH):
-                        logger.info("已從 Firestore 同步最新的雙節點變動資料。")
-                except Exception as e:
-                    pass
-
+            market_open = is_market_open(force_test=force_test)
+            _pull_from_firestore(market_open)
+            if market_open:
                 logger.info("執行盤中風控巡邏比對...")
                 triggered_stop = run_patrol_cycle(force_test=force_test)
                 if triggered_stop > 0:

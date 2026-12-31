@@ -260,7 +260,7 @@ python -X utf8 test_bot_logic.py
 2. 進入 **Cloud Firestore**，點擊 **Create database**。
 3. **重要**：請建立「原生模式 (Native Mode)」的資料庫，並將資料庫名稱保持預設的 **`default`**，位置可選 `asia-east1` (台灣)。
 4. 進入專案設定 ➔ **服務帳戶 (Service Accounts)** ➔ **產生新的私鑰 (Generate new private key)**。
-5. 將下載的 JSON 檔案重新命名為 **`firebase_key.json`** 並放入本專案的根目錄。
+5. 將下載的 JSON 檔案重新命名為 **`firebase_key.json`** 並放入本專案的根目錄；Render 端則到 **Environment ➔ Secret Files** 新增同名檔案（金鑰不可進 git）。
 6. 系統偵測到 `firebase_key.json` 後，便會自動啟用雙節點同步機制。
 
 #### 7. LINE 對話常用指令一覽
@@ -367,6 +367,7 @@ python -X utf8 test_bot_logic.py
 本專案遵循 [語意化版本 2.0.0 (SemVer)](https://semver.org/lang/zh-TW/) 規範，使用 Git Tags 進行正式發布管理。
 | 版本 | 核心功能大綱 |
 |:---:|---|
+| **`v3.7.2`** | 修復 Render 雲端未接上 Firestore，啟動時即拉回持倉與自選 |
 | **`v3.7.1`** | 修復 LINE Flex 圖卡 `rgba`/`transparent` 色碼錯誤與 Pre-Push 官方 API 強制驗證防護 |
 | **`v3.7.0`** | Cloud-Native Firestore 雙節點增量同步架構與熱遷移機制 |
 | **`v3.6.0`** | 跨時框訊號仲裁引擎 (MTF) 與動態停損校準 |

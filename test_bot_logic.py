@@ -561,5 +561,51 @@ class TestLineBotCore(unittest.TestCase):
         self.assertEqual(invalid, [], f"Flex Message 發現非法色碼（LINE API 會回傳 400 拒絕）: {invalid}")
 
 
+    def _run_one_offhours_cycle(self, last_sync_time):
+        """非盤中跑一輪巡邏迴圈，回傳 Firestore 拉取的 mock"""
+        import monitor_worker
+        from unittest.mock import patch
+
+        class _StopLoop(BaseException):
+            pass
+
+        with patch("monitor_worker.is_market_open", return_value=False), \
+             patch("monitor_worker.time.sleep", side_effect=_StopLoop), \
+             patch("firestore_sync._last_sync_time", last_sync_time), \
+             patch("firestore_sync.sync_from_firestore", return_value=True) as mock_sync:
+            with self.assertRaises(_StopLoop):
+                monitor_worker.start_worker_loop(interval_sec=60)
+        return mock_sync
+
+    def test_10_firestore_pull_outside_market_hours_until_synced(self):
+        """非盤中：尚未成功拉過就要拉（雲端容器重啟後 SQLite 是空的），拉過就不再輪詢"""
+        self._run_one_offhours_cycle(None).assert_called_once_with(bot_db.DEFAULT_DB_PATH)
+        self._run_one_offhours_cycle("2026-10-06 16:25:42").assert_not_called()
+
+    def test_12_startup_waits_for_first_pull(self):
+        """服務開始接訊息前必須先等第一次拉取結束，喚醒容器的那則訊息才查得到資料"""
+        import time as _t
+        import monitor_worker
+        from unittest.mock import patch
+        done = []
+
+        def _slow_pull(db_path):
+            _t.sleep(0.5)
+            done.append(db_path)
+            raise SystemExit  # 結束背景執行緒，避免測試後繼續巡邏真實資料庫
+
+        monitor_worker.FIRST_PULL_DONE.clear()
+        with patch("monitor_worker.is_market_open", return_value=False), \
+             patch("firestore_sync._last_sync_time", None), \
+             patch("firestore_sync.sync_from_firestore", side_effect=_slow_pull):
+            line_server.startup_event()
+            self.assertEqual(done[:1], [bot_db.DEFAULT_DB_PATH])
+
+    def test_11_firestore_dependency_declared(self):
+        """firestore_sync 用到的套件必須列在 requirements.txt，否則雲端會靜默停用同步"""
+        req_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "requirements.txt")
+        with open(req_path, encoding="utf-8") as f:
+            self.assertIn("google-cloud-firestore", f.read())
+
 if __name__ == "__main__":
     unittest.main()

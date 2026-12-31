@@ -241,7 +241,7 @@ app = FastAPI(title="Stock Quantitative LINE Bot Server", version="3.0.0")
 def startup_event():
     import threading
     try:
-        from monitor_worker import start_worker_loop
+        from monitor_worker import start_worker_loop, FIRST_PULL_DONE
         worker_thread = threading.Thread(
             target=start_worker_loop,
             kwargs={"interval_sec": 60, "force_test": False},
@@ -249,6 +249,9 @@ def startup_event():
         )
         worker_thread.start()
         logger.info("盤中風控巡邏背景執行緒已成功伴隨 FastAPI 啟動！")
+        # 雲端容器重啟後 SQLite 是空的，先等第一次 Firestore 拉取結束再接訊息
+        if not FIRST_PULL_DONE.wait(timeout=15):
+            logger.warning("Firestore 首次拉取逾 15 秒未完成，先開始接訊息。")
     except Exception as e:
         logger.error(f"啟動背景巡邏失敗: {e}")
 
